@@ -99,42 +99,6 @@ All 10 tasks run via Apache Airflow (`max_active_runs=1`, retries enabled) and d
 | `data_quality_and_reconciliation` | Row/USD conservation checks + `audit.*` logging | `success` | ~0.4s |
 
 ---
-
-## System Architecture
-
-```mermaid
-flowchart LR
-    SRC["Synthetic Sources\n(CSV & JSON)"] --> ING["Python Ingestion\n(SHA-256 Watermarks)"]
-    ING --> BRZ["MinIO Bronze\n(Immutable Raw)"]
-    BRZ --> B2S["PySpark Silver Job\n(Clean · Dedup · FK Check)"]
-    B2S --> SLV["MinIO Silver\n(Parquet)"]
-    B2S --> QRN["MinIO Quarantine\n(Invalid & Duplicates)"]
-    SLV --> S2G["PySpark Gold Job\n(FX USD + 8 Marts)"]
-    S2G --> GLD["MinIO Gold\n(Parquet)"]
-    GLD --> DW["PostgreSQL Warehouse\n(dw.* Star Schema)"]
-    DW --> AUD["Reconciliation & Audit\n(audit.* Tables)"]
-    DW --> API["NestJS API\n(localhost:3000)"]
-    API --> UI["Vue 3 Dashboard\n(localhost:5173)"]
-    DW --> PBI["Power BI\n(localhost:5433)"]
-    AF["Apache Airflow\n(Orchestration Only)"] -.-> ING
-    AF -.-> B2S
-    AF -.-> S2G
-    AF -.-> DW
-    AF -.-> AUD
-```
-
-See [docs/architecture.md](docs/architecture.md) for the Star Schema ERD and architectural trade-offs.
-
-### MinIO Data Lake Layout (`s3://bankflow/`)
-
-- `bronze/{branches,customers,accounts,exchange_rates,transactions}/ingest_date=YYYY-MM-DD/`
-- `silver/{branches,customers,accounts,exchange_rates,transactions}/` (Snappy Parquet)
-- `silver/quarantine/{branches,customers,accounts,exchange_rates,transactions}/`
-- `gold/{fact_transactions,daily_transaction_summary,monthly_transaction_summary,deposits_and_withdrawals,branch_transaction_volume,transaction_type_volume,account_activity,customer_activity,branch_performance}/`
-- `metadata/{ingestion_state,manifests,metrics}/`
-
----
-
 ## Services & Exposed Ports
 
 | Service | Container | Host URL / Port | Purpose |
