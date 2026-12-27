@@ -1,0 +1,303 @@
+# =============================================================================
+# BankFlow - Banking Data Engineering & Analytics Platform
+# Docker Compose Infrastructure
+# =============================================================================
+
+x-spark-common: &spark-common
+  image: bankflow-spark:3.5.3
+  env_file:
+    - .env
+  environment:
+    PYTHONPATH: /opt/bankflow:/opt/spark/python:/opt/spark/python/lib/py4j-0.10.9.7-src.zip
+  volumes:
+    - ./config:/opt/bankflow/config:ro
+    - ./ingestion:/opt/bankflow/ingestion:ro
+    - ./spark:/opt/bankflow/spark:ro
+    - ./warehouse:/opt/bankflow/warehouse:ro
+    - ./tests:/opt/bankflow/tests:ro
+    - bankflow_landing:/opt/bankflow/data/landing
+  networks:
+    - bankflow-net
+
+x-airflow-common: &airflow-common
+  image: apache/airflow:2.10.3-python3.11
+  env_file:
+    - .env
+  environment:
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@postgres:5432/${AIRFLOW_DB_NAME}
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY}
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "false"
+    PYTHONPATH: /opt/bankflow
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags:ro
+    - ./config:/opt/bankflow/config:ro
+    - airflow_logs:/opt/airflow/logs
+  networks:
+    - bankflow-net
+
+services:
+  # ---------------------------------------------------------------------------
+  # 1. PostgreSQL: Airflow Metadata DB + BankFlow Star Schema Data Warehouse
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:17
+    container_name: bankflow-postgres
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      POSTGRES_USER: ${POSTGRES_SUPERUSER}
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD}
+      POSTGRES_DB: postgres
+    ports:
+      - "${POSTGRES_HOST_PORT:-5433}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./warehouse/init_databases.sh:/docker-entrypoint-initdb.d/01_init_databases.sh:ro
+      - ./warehouse:/opt/warehouse_sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_SUPERUSER} -d ${WAREHOUSE_DB_NAME}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    mem_limit: 512m
+    networks:
+      - bankflow-net
+
+  # ---------------------------------------------------------------------------
+  # 2. MinIO: S3-Compatible Data Lake (Bronze / Silver / Gold)
+  # ---------------------------------------------------------------------------
+  minio:
+    # Community drop-in MinIO release (official minio/minio Docker Hub images were archived)
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    container_name: bankflow-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    env_file:
+      - .env
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    ports:
+      - "${MINIO_API_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    mem_limit: 512m
+    networks:
+      - bankflow-net
+
+  # One-shot initializer: creates the `bankflow` bucket automatically
+  minio-init:
+    image: pgsty/mc:RELEASE.2026-12-26T00-00-00Z
+    container_name: bankflow-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    env_file:
+      - .env
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD} &&
+      mc mb --ignore-existing local/$${MINIO_BUCKET} &&
+      echo 'MinIO bucket ready:' $${MINIO_BUCKET}
+      "
+    networks:
+      - bankflow-net
+
+  # ---------------------------------------------------------------------------
+  # 3. Apache Spark Standalone Cluster + Internal Job Runner
+  # ---------------------------------------------------------------------------
+  spark-master:
+    <<: *spark-common
+    build:
+      context: .
+      dockerfile: docker/spark/Dockerfile
+    container_name: bankflow-spark-master
+    restart: unless-stopped
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master", "--host", "spark-master", "--port", "7077", "--webui-port", "8080"]
+    ports:
+      - "${SPARK_MASTER_PORT:-7077}:7077"
+      - "${SPARK_MASTER_UI_PORT:-8081}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    mem_limit: 512m
+
+  spark-worker:
+    <<: *spark-common
+    container_name: bankflow-spark-worker
+    restart: unless-stopped
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077", "--cores", "${SPARK_WORKER_CORES:-2}", "--memory", "${SPARK_WORKER_MEMORY:-1536m}"]
+    mem_limit: 2g
+
+  # Dedicated execution runner for Python ingestion & spark-submit jobs.
+  # Airflow calls this internal HTTP service so Airflow itself never runs data processing.
+  spark-runner:
+    <<: *spark-common
+    container_name: bankflow-spark-runner
+    restart: unless-stopped
+    depends_on:
+      spark-master:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    command: ["python3", "/opt/bankflow/spark/job_runner.py"]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8888/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    mem_limit: 1536m
+
+  # ---------------------------------------------------------------------------
+  # 4. Apache Airflow (Orchestration Only)
+  # ---------------------------------------------------------------------------
+  airflow-init:
+    <<: *airflow-common
+    container_name: bankflow-airflow-init
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate &&
+        airflow users create \
+          --username "${AIRFLOW_ADMIN_USER}" \
+          --password "${AIRFLOW_ADMIN_PASSWORD}" \
+          --firstname BankFlow \
+          --lastname Admin \
+          --role Admin \
+          --email "${AIRFLOW_ADMIN_EMAIL}" || true
+    mem_limit: 768m
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: bankflow-airflow-webserver
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      spark-runner:
+        condition: service_healthy
+    command: webserver
+    ports:
+      - "${AIRFLOW_WEBSERVER_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    mem_limit: 1g
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: bankflow-airflow-scheduler
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      spark-runner:
+        condition: service_healthy
+    command: scheduler
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname \"$${HOSTNAME}\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    mem_limit: 1g
+
+  # ---------------------------------------------------------------------------
+  # 5. Analytics Web Dashboard (NestJS Backend + Vue 3 Frontend)
+  # ---------------------------------------------------------------------------
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: bankflow-backend:1.0.0
+    container_name: bankflow-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      BACKEND_PORT: 3000
+    ports:
+      - "${BACKEND_HOST_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    mem_limit: 256m
+    networks:
+      - bankflow-net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: bankflow-frontend:1.0.0
+    container_name: bankflow-frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${FRONTEND_HOST_PORT:-5173}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:80"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    mem_limit: 128m
+    networks:
+      - bankflow-net
+
+volumes:
+  postgres_data:
+    name: bankflow_postgres_data
+  minio_data:
+    name: bankflow_minio_data
+  airflow_logs:
+    name: bankflow_airflow_logs
+  bankflow_landing:
+    name: bankflow_landing_data
+
+networks:
+  bankflow-net:
+    name: bankflow-net
+    driver: bridge
